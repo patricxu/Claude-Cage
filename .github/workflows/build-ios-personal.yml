@@ -1,0 +1,109 @@
+name: Build Cage iOS unsigned IPA
+on:
+  push:
+    branches: ['build/ios-personal']
+    paths: ['.github/workflows/build-ios-personal.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cage-ios-personal-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build-ios:
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mobile/bindings/go.mod
+          cache: false
+      - name: Record source and toolchain
+        run: |
+          mkdir -p dist
+          {
+            echo "Source: $(git rev-parse HEAD)"
+            echo "Run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Runner: $(uname -sm)"
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            node --version
+            go version
+          } | tee dist/build-info.txt
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+      - name: Build upstream iPhone application
+        run: |
+          set -o pipefail
+          bash mobile/build.sh ios 2>&1 | tee dist/ios-build.log
+      - name: Verify device architecture and package unsigned IPA
+        run: |
+          set -euo pipefail
+          app=mobile/.build/ios/products/Debug-iphoneos/CageMobile.app
+          test -d "$app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          test -s "$app/$executable"
+          archs=$(lipo -archs "$app/$executable")
+          [[ "$archs" == arm64 ]]
+          xcrun vtool -show-build "$app/$executable" | tee dist/device-platform.txt
+          grep -Eq 'platform[[:space:]]+IOS$' dist/device-platform.txt
+          test ! -e "$app/embedded.mobileprovision"
+          test ! -e "$app/_CodeSignature"
+          if codesign -dv "$app" >dist/signature-check.txt 2>&1; then
+            echo "Unexpected code signature; inspect before distributing." >&2
+            exit 1
+          fi
+          grep -q 'not signed at all' dist/signature-check.txt
+          plutil -p "$app/Info.plist" > dist/app-info.txt
+          {
+            echo "Architecture: $archs"
+            echo "Platform: iPhoneOS (device, not simulator)"
+            echo "Signing: unsigned; must be signed locally before installation"
+            echo "Secure Enclave and Keychain source unchanged"
+            echo "No device pairing or runtime verification performed by this build"
+          } >> dist/build-info.txt
+          mkdir -p dist/package/Payload
+          ditto "$app" dist/package/Payload/CageMobile.app
+          (cd dist/package && zip -qry ../CageMobile.ipa Payload)
+          python3 - <<'PY'
+          import plistlib, zipfile
+          with zipfile.ZipFile("dist/CageMobile.ipa") as ipa:
+              assert ipa.testzip() is None
+              info = plistlib.loads(ipa.read("Payload/CageMobile.app/Info.plist"))
+              assert info["CFBundleSupportedPlatforms"] == ["iPhoneOS"], info
+              assert float(info["MinimumOSVersion"]) >= 17.0, info
+              assert "Payload/CageMobile.app/" + info["CFBundleExecutable"] in ipa.namelist()
+              print("Verified IPA container:", info["CFBundleIdentifier"], info["MinimumOSVersion"])
+          PY
+          (cd dist && shasum -a 256 CageMobile.ipa > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Upload unsigned IPA and verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: CageMobile-iOS-arm64-unsigned
+          path: |
+            dist/CageMobile.ipa
+            dist/SHA256SUMS
+            dist/build-info.txt
+            dist/device-platform.txt
+            dist/signature-check.txt
+            dist/app-info.txt
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CageMobile-iOS-build-log
+          path: dist/ios-build.log
+          if-no-files-found: ignore
+          retention-days: 7
